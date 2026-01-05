@@ -2502,10 +2502,27 @@ class Trainer:
             total_updates = steps_in_epoch // args.gradient_accumulation_steps + 1
             if args.gradient_accumulation_steps == 1:
                 total_updates -= 1
+            profiling_path = os.getenv('TORCH_PROFILING_TRACE', None)
+            if profiling_path is not None:
+                prof = torch.profiler.profile(
+                        activities=[torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.MUSA],
+                        schedule=torch.profiler.schedule(wait=0, warmup=5, active=2, repeat=1),
+                        on_trace_ready=torch.profiler.tensorboard_trace_handler(profiling_path),
+                        profile_memory=True,
+                        record_shapes=True,
+                        with_stack=True,
+                        experimental_config=torch._C._profiler._ExperimentalConfig(verbose=True)
+                        )
+            else:
+                prof = None
+            if prof is not None:
+                prof.start()
             for _ in range(total_updates):
                 update_step += 1
                 num_batches = args.gradient_accumulation_steps if update_step != (total_updates - 1) else remainder
                 batch_samples, num_items_in_batch = self.get_batch_samples(epoch_iterator, num_batches, args.device)
+                if prof is not None:
+                    prof.step()
                 for i, inputs in enumerate(batch_samples):
                     step += 1
                     do_sync_step = (step + 1) % args.gradient_accumulation_steps == 0 or (step + 1) == steps_in_epoch
@@ -2635,6 +2652,8 @@ class Trainer:
                     if is_torch_xla_available():
                         xm.mark_step()
                     break
+            if prof is not None:
+                prof.stop()
             if step < 0:
                 logger.warning(
                     "There seems not to be a single sample in your epoch_iterator, stopping training at step"
@@ -2642,7 +2661,6 @@ class Trainer:
                     f" num_steps ({max_steps}) higher than the number of available samples."
                 )
                 self.control.should_training_stop = True
-
             self.control = self.callback_handler.on_epoch_end(args, self.state, self.control)
             self._maybe_log_save_evaluate(tr_loss, grad_norm, model, trial, epoch, ignore_keys_for_eval, start_time)
 
